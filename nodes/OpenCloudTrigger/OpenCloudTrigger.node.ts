@@ -75,7 +75,7 @@ const MESSAGE_TO_EVENT = new Map<string, ActivityEvent>(
 
 // The activitylog stores an activity some seconds after it happened (write
 // buffer and event queue). Activities that arrive later than this are missed.
-const LOOKBACK_MS = 10 * 60 * 1000;
+export const LOOKBACK_MS = 10 * 60 * 1000;
 
 const MANUAL_LIMIT = 20;
 const MANUAL_PAGE_SIZE = 100;
@@ -98,6 +98,8 @@ interface PollState {
 
 // n8n creates one IPollFunctions object per activation and reuses it for
 // every poll of that activation, so the object identifies the activation.
+// If n8n created one per poll, every poll would start a new baseline and the
+// trigger would never fire: the active-workflow e2e test catches that.
 const activationTokens = new WeakMap<IPollFunctions, string>();
 
 function activationToken(fns: IPollFunctions): string {
@@ -128,6 +130,8 @@ function isoMillis(time: string | number): string {
 	return new Date(typeof time === 'string' ? Date.parse(time) : time).toISOString();
 }
 
+const after = (cutoff: string) => `mtime>"${cutoff}"`;
+
 async function fetchActivities(
 	this: IPollFunctions,
 	spaceId: string,
@@ -153,9 +157,9 @@ async function fetchActivities(
 				`The credential's user may not read the activities of space ${spaceId}, or the space does not exist`,
 				{
 					description:
-						'OpenCloud answers 403 both when the space does not exist and when the user lacks the permission. ' +
-						'It shows the activities of a space only to users who may list its members and shares, ' +
-						'for example the managers of a project space or the owner of a personal space.',
+						"Check that the space in 'Space' still exists, and use a credential whose user may list the space's members and shares, " +
+						'for example a manager of the project space or the owner of the personal space. ' +
+						'OpenCloud answers 403 in both cases.',
 				},
 			);
 		}
@@ -165,7 +169,7 @@ async function fetchActivities(
 				`OpenCloud rejected the activity query for space ${spaceId}`,
 				{
 					description:
-						'Check the space ID: pick the space from the list, or paste its ID (the drive ID, of the form storageId$spaceId).',
+						"Check 'Space': pick the space from the list, or paste its ID (the drive ID, of the form storageId$spaceId).",
 				},
 			);
 		}
@@ -190,8 +194,10 @@ function advance(
 		seen[activity.id] = activity.times.recordedTime;
 		cutoff = Math.max(cutoff, Date.parse(activity.times.recordedTime) - LOOKBACK_MS);
 	}
+	// The cutoff has millisecond precision, recorded times have nanoseconds: an
+	// activity in the cutoff's millisecond can still be after it on the server.
 	for (const [id, recordedTime] of Object.entries(seen)) {
-		if (Date.parse(recordedTime) <= cutoff) delete seen[id];
+		if (Date.parse(recordedTime) < cutoff) delete seen[id];
 	}
 	state.cutoff = isoMillis(cutoff);
 	state.seen = seen;
@@ -206,7 +212,7 @@ async function startBaseline(
 	const cutoff = newest
 		? isoMillis(Date.parse(newest.times.recordedTime) - LOOKBACK_MS)
 		: isoMillis(0);
-	const present = newest ? await fetchActivities.call(this, spaceId, [`mtime>"${cutoff}"`]) : [];
+	const present = newest ? await fetchActivities.call(this, spaceId, [after(cutoff)]) : [];
 	const next = { cutoff, seen: {} };
 	advance(next, present);
 	state.spaceId = spaceId;
@@ -221,19 +227,27 @@ async function newestMatching(
 	filtered: boolean,
 ): Promise<Activity[]> {
 	const pageSize = filtered ? MANUAL_PAGE_SIZE : MANUAL_LIMIT;
-	const found: Activity[] = [];
+	const found = new Map<string, Activity>();
 	let before: string | undefined;
-	for (let page = 0; page < MANUAL_MAX_PAGES && found.length < MANUAL_LIMIT; page++) {
+	for (let page = 0; page < MANUAL_MAX_PAGES; page++) {
 		const batch = await fetchActivities.call(this, spaceId, [
 			'sort:desc',
 			`limit:${pageSize}`,
 			...(before ? [`mtime<"${before}"`] : []),
 		]);
-		found.push(...batch.filter(matches));
-		if (batch.length < pageSize) break;
-		before = isoMillis(batch[batch.length - 1].times.recordedTime);
+		for (const activity of batch.filter(matches)) found.set(activity.id, activity);
+		if (batch.length < pageSize || found.size >= MANUAL_LIMIT) break;
+		// The server orders by storage, not by time, and `mtime<` is exclusive
+		// and has millisecond precision: page from the oldest time of the batch,
+		// including its millisecond, and drop what was already found.
+		const oldest = Math.min(...batch.map((a) => Date.parse(a.times.recordedTime)));
+		const next = isoMillis(oldest + 1);
+		if (next === before) break;
+		before = next;
 	}
-	return found.slice(0, MANUAL_LIMIT);
+	return [...found.values()]
+		.sort((a, b) => Date.parse(b.times.recordedTime) - Date.parse(a.times.recordedTime))
+		.slice(0, MANUAL_LIMIT);
 }
 
 export class OpenCloudTrigger implements INodeType {
@@ -282,7 +296,7 @@ export class OpenCloudTrigger implements INodeType {
 						displayName: 'By ID',
 						name: 'id',
 						type: 'string',
-						placeholder: '6075b3aa-...$7cb63fc5-...',
+						placeholder: 'e.g. 6075b3aa-...$7cb63fc5-...',
 					},
 				],
 			},
@@ -292,7 +306,7 @@ export class OpenCloudTrigger implements INodeType {
 				type: 'multiOptions',
 				default: [ANY_EVENT],
 				description:
-					'Which activity types to emit. "Any Event" (or an empty list) emits every activity, including ones of unknown type (event "other").',
+					"Which activity types to emit. 'Any Event' (or an empty list) emits every activity, including ones of unknown type (event 'other').",
 				options: [
 					{ name: 'Any Event', value: ANY_EVENT, description: 'Every activity in the space' },
 					...ACTIVITY_TYPES.map((t) => ({ name: t.name, value: t.key })),
@@ -331,14 +345,22 @@ export class OpenCloudTrigger implements INodeType {
 			this.getNodeParameter('spaceId', '', { extractValue: true }) ?? '',
 		).trim();
 		if (spaceId === '') {
-			throw new NodeOperationError(this.getNode(), 'No space selected');
-		}
-		if (/["\\]/.test(spaceId)) {
-			throw new NodeOperationError(this.getNode(), `Invalid space ID ${spaceId}`, {
-				description: 'A space ID (drive ID) has the form storageId$spaceId and contains no quotes.',
+			throw new NodeOperationError(this.getNode(), "The 'Space' parameter is empty", {
+				description:
+					'Pick a space from the list, or paste its ID (the drive ID, of the form storageId$spaceId).',
 			});
 		}
-		const events = this.getNodeParameter('events', []) as string[];
+		if (/["\\]/.test(spaceId)) {
+			throw new NodeOperationError(
+				this.getNode(),
+				`The 'Space' parameter contains an invalid ID: ${spaceId}`,
+				{
+					description:
+						'A space ID (drive ID) has the form storageId$spaceId and contains no quotes or backslashes. Pick the space from the list, or paste its ID.',
+				},
+			);
+		}
+		const events = this.getNodeParameter('events', []) as Array<ActivityEvent | typeof ANY_EVENT>;
 		const anyEvent = events.length === 0 || events.includes(ANY_EVENT);
 		const matches = (activity: Activity): boolean => anyEvent || events.includes(eventOf(activity));
 
@@ -363,7 +385,7 @@ export class OpenCloudTrigger implements INodeType {
 			return null;
 		}
 
-		const recent = await fetchActivities.call(this, spaceId, [`mtime>"${state.cutoff}"`]);
+		const recent = await fetchActivities.call(this, spaceId, [after(state.cutoff)]);
 		const seen = state.seen;
 		const fresh = recent.filter((a) => !Object.prototype.hasOwnProperty.call(seen, a.id));
 		advance(state as Required<Pick<PollState, 'cutoff' | 'seen'>>, recent);

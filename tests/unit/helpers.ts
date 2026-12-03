@@ -45,7 +45,7 @@ export const fixtures = {
 	},
 };
 
-const credentials = {
+export const testCredentials = {
 	serverUrl: fixtures.TEST_SERVER,
 	user: process.env.OPENCLOUD_USER ?? 'admin',
 	password: process.env.OPENCLOUD_PASSWORD ?? 'admin',
@@ -81,7 +81,7 @@ export async function getPersonalDriveId(): Promise<string> {
 	if (cachedPersonalDriveId) return cachedPersonalDriveId;
 
 	const res = await axios.get(`${INTEGRATION_URL}/graph/v1.0/me/drives`, {
-		auth: { username: credentials.user, password: credentials.password },
+		auth: { username: testCredentials.user, password: testCredentials.password },
 		httpsAgent: new https.Agent({ rejectUnauthorized: false }),
 		validateStatus: () => true,
 	});
@@ -118,7 +118,7 @@ function buildRequestSpy() {
 			headers: { ...(options.headers as Record<string, string>) },
 			params: options.qs,
 			data: options.body,
-			auth: { username: credentials.user, password: credentials.password },
+			auth: { username: testCredentials.user, password: testCredentials.password },
 			validateStatus: () => true,
 			httpsAgent: new https.Agent({ rejectUnauthorized: false }),
 		};
@@ -177,7 +177,7 @@ export function makeExecuteFunctions(opts: {
 		parameterValue(opts.parameters, name, fallback, options),
 	);
 
-	fns.getCredentials.mockResolvedValue(credentials);
+	fns.getCredentials.mockResolvedValue(testCredentials);
 
 	const inputItem = opts.inputBinary
 		? {
@@ -235,7 +235,7 @@ export function makeLoadOptionsFunctions(opts: {
 	fns.getCurrentNodeParameter.mockImplementation(
 		(name) => opts.currentParameters?.[name] as NodeParameterValueType,
 	);
-	fns.getCredentials.mockResolvedValue(credentials);
+	fns.getCredentials.mockResolvedValue(testCredentials);
 	fns.getNode.mockReturnValue(testNode('OpenCloud', '@opencloud-eu/n8n-nodes-opencloud.openCloud'));
 
 	const requestSpy = buildRequestSpy();
@@ -269,7 +269,7 @@ export function makePollFunctions(opts: {
 	fns.getMode.mockReturnValue(opts.mode ?? 'trigger');
 	fns.getActivationMode.mockReturnValue(opts.activationMode ?? 'init');
 	fns.getWorkflowStaticData.mockReturnValue(staticData);
-	fns.getCredentials.mockResolvedValue(credentials);
+	fns.getCredentials.mockResolvedValue(testCredentials);
 	const logger = { warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() };
 	Object.assign(fns, { logger });
 	fns.getNode.mockReturnValue(testNode('OpenCloud Trigger', '@opencloud-eu/n8n-nodes-opencloud.openCloudTrigger'));
@@ -323,102 +323,6 @@ export function nockMeDrives(): void {
 		.reply(200, {
 			value: [{ id: fixtures.MOCK_DRIVE, name: 'Personal', driveType: 'personal' }],
 		});
-}
-
-const integrationRequest = (config: AxiosRequestConfig) =>
-	axios.request({
-		...config,
-		url: `${INTEGRATION_URL}${config.url}`,
-		auth: { username: credentials.user, password: credentials.password },
-		httpsAgent: new https.Agent({ rejectUnauthorized: false }),
-		validateStatus: () => true,
-	});
-
-/** Integration mode only: creates a project space and returns its drive id. */
-export async function createProjectSpace(name: string): Promise<string> {
-	const res = await integrationRequest({
-		method: 'POST',
-		url: '/graph/v1.0/drives',
-		data: { name, driveType: 'project' },
-	});
-	if (res.status !== 201 && res.status !== 200) {
-		throw new Error(`Could not create project space ${name} (HTTP ${res.status})`);
-	}
-	return (res.data as { id: string }).id;
-}
-
-/** Integration mode only: disables and purges a project space. */
-export async function deleteProjectSpace(driveId: string): Promise<void> {
-	await integrationRequest({ method: 'DELETE', url: `/graph/v1.0/drives/${driveId}` });
-	await integrationRequest({
-		method: 'DELETE',
-		url: `/graph/v1.0/drives/${driveId}`,
-		headers: { Purge: 'T' },
-	});
-}
-
-/** Integration mode only: uploads a small text file to the root of a drive. */
-export async function uploadTextFile(driveId: string, name: string, content: string): Promise<void> {
-	const res = await integrationRequest({
-		method: 'PUT',
-		url: `/dav/spaces/${driveId}/${encodeURIComponent(name)}`,
-		data: content,
-		headers: { 'Content-Type': 'text/plain' },
-	});
-	if (res.status >= 300) throw new Error(`Could not upload ${name} (HTTP ${res.status})`);
-}
-
-export interface FakeActivity {
-	id: string;
-	recordedTime: string;
-	message: string;
-	resourceName?: string;
-}
-
-/**
- * Mock mode: answers the activitylog endpoint from an in-memory list, applying
- * the KQL terms the way the server does (`mtime>` and `mtime<` are exclusive,
- * `sort:desc` reverses the ascending order, `limit` cuts after sorting).
- * Register it in each test, as isolateNetwork() removes all interceptors.
- */
-export function fakeActivityLog(activities: FakeActivity[] = []) {
-	nock(MOCK_SERVER)
-		.persist()
-		.get('/graph/v1beta1/extensions/org.libregraph/activities')
-		.query(true)
-		.reply((request: { url: string }) => {
-			const kql = new URL(request.url).searchParams.get('kql') ?? '';
-			let result = [...activities].sort((a, b) => Date.parse(a.recordedTime) - Date.parse(b.recordedTime));
-			let limit = 0;
-			for (const term of kql.split(' AND ')) {
-				const time = /^mtime([<>])"(.+)"$/.exec(term);
-				if (time) {
-					const bound = Date.parse(time[2]);
-					result = result.filter((a) =>
-						time[1] === '>' ? Date.parse(a.recordedTime) > bound : Date.parse(a.recordedTime) < bound,
-					);
-				}
-				if (term === 'sort:desc') result.reverse();
-				if (term.startsWith('limit:')) limit = Number(term.slice('limit:'.length));
-			}
-			if (limit > 0) result = result.slice(0, limit);
-			return [
-				200,
-				{
-					value: result.map((a) => ({
-						id: a.id,
-						times: { recordedTime: a.recordedTime },
-						template: { message: a.message, variables: { resource: { name: a.resourceName ?? '' } } },
-					})),
-				},
-			];
-		});
-	return {
-		activities,
-		add(activity: FakeActivity) {
-			activities.push(activity);
-		},
-	};
 }
 
 /** Re-export shapes used by tests. */
