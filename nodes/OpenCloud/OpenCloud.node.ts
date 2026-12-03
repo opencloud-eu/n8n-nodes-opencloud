@@ -19,7 +19,7 @@ import type {
 	DrivesResponse,
 	RoleDefinition,
 } from './GenericFunctions';
-import { openCloudApiRequest } from './GenericFunctions';
+import { driveLabel, extractHttpCode, openCloudApiRequest } from './GenericFunctions';
 
 function driveChildrenUrl(driveId: string, itemId: string): string {
 	return `/graph/v1.0/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(itemId)}/children`;
@@ -804,7 +804,7 @@ export class OpenCloud implements INodeType {
 				)) as DrivesResponse;
 
 				return (response.value ?? []).map((drive) => ({
-					name: `${drive.name} (${drive.driveType ?? 'drive'})`,
+					name: driveLabel(drive),
 					value: drive.id ?? '',
 				}));
 			},
@@ -1139,11 +1139,7 @@ export class OpenCloud implements INodeType {
 								false,
 							);
 						} catch (error) {
-							const httpCode = String(
-								(error as { httpCode?: unknown }).httpCode ??
-								(error as { statusCode?: unknown }).statusCode ??
-								'',
-							);
+							const httpCode = extractHttpCode(error);
 							if (httpCode === '405') continue;
 							throw new NodeApiError(this.getNode(), error as JsonObject, { itemIndex: i });
 						}
@@ -1275,11 +1271,7 @@ export class OpenCloud implements INodeType {
 							false,
 						);
 					} catch (error) {
-						const httpCode = String(
-							(error as { httpCode?: unknown }).httpCode ??
-							(error as { statusCode?: unknown }).statusCode ??
-							'',
-						);
+						const httpCode = extractHttpCode(error);
 						if (operation === 'move' && httpCode === '502') {
 							// NodeOperationError (not NodeApiError) on purpose: if the helper
 							// ever throws a NodeApiError directly, NodeApiError's constructor
@@ -1363,12 +1355,7 @@ export class OpenCloud implements INodeType {
 							// NodeApiError) on purpose: NodeApiError's constructor rewrites
 							// the surface message via httpCode COMMON_ERRORS mappings
 							// ("400" -> "Bad request"), clobbering our hint.
-							const code = String(
-								(error as { httpCode?: unknown }).httpCode ??
-									(error as { statusCode?: unknown }).statusCode ??
-									(error as { cause?: { statusCode?: unknown } }).cause?.statusCode ??
-									'',
-							);
+							const code = extractHttpCode(error);
 							if (code === '400') {
 								throw new NodeOperationError(
 									this.getNode(),

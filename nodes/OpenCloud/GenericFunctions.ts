@@ -68,6 +68,15 @@ export interface OpenCloudCollection<T> {
 export type DrivesResponse = OpenCloudCollection<Drive>;
 export type DriveItemsResponse = OpenCloudCollection<DriveItem>;
 
+export function driveLabel(drive: Drive): string {
+	return `${drive.name ?? drive.id} (${drive.driveType ?? 'drive'})`;
+}
+
+export function extractHttpCode(error: unknown): string {
+	const e = error as { httpCode?: unknown; statusCode?: unknown; cause?: { statusCode?: unknown } };
+	return String(e.httpCode ?? e.statusCode ?? e.cause?.statusCode ?? '');
+}
+
 // Unified role definition exposed by /roleManagement/permissions/roleDefinitions.
 // Each role bundles a set of allowed resource actions; the `condition` string
 // on a rolePermission carries the resource-type predicate the server uses to
