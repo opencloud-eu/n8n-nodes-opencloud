@@ -10,20 +10,13 @@ import type {
 } from 'n8n-workflow';
 import { NodeApiError, NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
-import { openCloudApiRequest } from '../OpenCloud/GenericFunctions';
+import type { DrivesResponse, OpenCloudCollection } from '../OpenCloud/GenericFunctions';
+import { driveLabel, extractHttpCode, openCloudApiRequest } from '../OpenCloud/GenericFunctions';
 
-// Activity-type catalogue. The activitylog API returns a localized
-// `template.message` (in the user's or the instance's language, for example
-// German). The node requests `Accept-Language: en`, which the server prefers over
-// the user's language setting, and matches the English template strings. Source
-// of truth: opencloud services/activitylog/pkg/service/http/response.go
-// (Message*). Every template of an activity the server records is listed, so
-// that `other` only shows up when the server added or changed one. Not listed:
-// MessageResourceDownloaded ("{resource} was downloaded via public link
-// {token}"). The activitylog does not record downloads (disabled, see
-// owncloud/ocis#10293), and when it did, any read through a public link counted,
-// opening a file included.
-const ACTIVITY_TYPES: ReadonlyArray<{ key: string; name: string; message: string }> = [
+// The activitylog has no type field, so the event type is derived from the
+// English message template (requested with Accept-Language: en). Source:
+// opencloud services/activitylog/pkg/service/http/response.go.
+const ACTIVITY_TYPES = [
 	{
 		key: 'fileAdded',
 		name: 'File or Folder Added',
@@ -69,75 +62,78 @@ const ACTIVITY_TYPES: ReadonlyArray<{ key: string; name: string; message: string
 		name: 'Member Removed From Space',
 		message: '{user} removed {sharee} from {space}',
 	},
-];
+] as const;
 
-const MESSAGE_TO_EVENT = new Map(ACTIVITY_TYPES.map((t) => [t.message, t.key]));
-
-// Event filter value that matches every activity, as in n8n's own triggers.
 const ANY_EVENT = '*';
+const OTHER_EVENT = 'other';
 
-// How far back each scheduled poll looks before the newest activity it has
-// seen. The activitylog stores an activity some time after it happened: it
-// buffers writes (ACTIVITYLOG_WRITE_BUFFER_DURATION, 10s by default) and
-// processes events from a queue. Activities that show up later than this are
-// missed. Activities inside the window are de-duplicated by id.
+type ActivityEvent = (typeof ACTIVITY_TYPES)[number]['key'] | typeof OTHER_EVENT;
+
+const MESSAGE_TO_EVENT = new Map<string, ActivityEvent>(
+	ACTIVITY_TYPES.map((t) => [t.message, t.key]),
+);
+
+// The activitylog stores an activity some seconds after it happened (write
+// buffer and event queue). Activities that arrive later than this are missed.
 const LOOKBACK_MS = 10 * 60 * 1000;
 
-// A manual test run shows the newest activities only.
 const MANUAL_LIMIT = 20;
+const MANUAL_PAGE_SIZE = 100;
+const MANUAL_MAX_PAGES = 5;
 
 interface Activity {
-	id?: string;
-	times?: { recordedTime?: string };
+	id: string;
+	times: { recordedTime: string };
 	template?: { message?: string; variables?: IDataObject };
 }
 
-interface ActivitiesResponse {
-	value?: Activity[];
-}
+type ActivitiesResponse = OpenCloudCollection<Partial<Activity>>;
 
-type IdentifiedActivity = Activity & { id: string };
-
-// Kept in the workflow's static data between scheduled polls.
 interface PollState {
-	// The space the state belongs to. Another space starts a new baseline.
 	spaceId?: string;
-	// Lower bound (exclusive, ISO 8601) of the next query.
+	activation?: string;
 	cutoff?: string;
-	// Ids of the activities after `cutoff` that were already seen, with their
-	// recordedTime. Ids leave the set when the cutoff passes them, not when they
-	// are missing from a response, because the server leaves out activities it
-	// fails to resolve and returns them again later.
 	seen?: Record<string, string>;
 }
 
-function eventOf(a: Activity): string {
-	return MESSAGE_TO_EVENT.get(a.template?.message ?? '') ?? 'other';
+// n8n creates one IPollFunctions object per activation and reuses it for
+// every poll of that activation, so the object identifies the activation.
+const activationTokens = new WeakMap<IPollFunctions, string>();
+
+function activationToken(fns: IPollFunctions): string {
+	let token = activationTokens.get(fns);
+	if (token === undefined) {
+		token = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+		activationTokens.set(fns, token);
+	}
+	return token;
 }
 
-function decorate(a: Activity, spaceId: string): IDataObject {
+function eventOf(activity: Activity): ActivityEvent {
+	return MESSAGE_TO_EVENT.get(activity.template?.message ?? '') ?? OTHER_EVENT;
+}
+
+function toOutputItem(activity: Activity, spaceId: string): IDataObject {
 	return {
-		event: eventOf(a),
-		recordedTime: a.times?.recordedTime,
-		id: a.id,
+		event: eventOf(activity),
+		recordedTime: activity.times.recordedTime,
+		id: activity.id,
 		spaceId,
-		message: a.template?.message,
-		variables: a.template?.variables,
+		message: activity.template?.message,
+		variables: activity.template?.variables,
 	};
 }
 
-function timeOf(a: Activity): number {
-	const t = Date.parse(a.times?.recordedTime ?? '');
-	return Number.isNaN(t) ? NaN : t;
+function isoMillis(time: string | number): string {
+	return new Date(typeof time === 'string' ? Date.parse(time) : time).toISOString();
 }
 
 async function fetchActivities(
 	this: IPollFunctions,
 	spaceId: string,
 	terms: string[],
-): Promise<IdentifiedActivity[]> {
-	// The id MUST be quoted: the literal `$` in {storageId}${spaceId} otherwise
-	// breaks the KQL tokenizer.
+): Promise<Activity[]> {
+	// Quoted, because the `$` in a drive id breaks the KQL tokenizer otherwise.
 	const kql = encodeURIComponent([`itemid:"${spaceId}"`, ...terms].join(' AND '));
 	let response: ActivitiesResponse;
 	try {
@@ -150,65 +146,94 @@ async function fetchActivities(
 			true,
 		)) as ActivitiesResponse;
 	} catch (error) {
-		const httpCode = String((error as { httpCode?: unknown }).httpCode ?? '');
+		const httpCode = extractHttpCode(error);
 		if (httpCode === '403') {
 			throw new NodeOperationError(
 				this.getNode(),
 				`The credential's user may not read the activities of space ${spaceId}, or the space does not exist`,
 				{
 					description:
-						'OpenCloud answers 403 both when the space was deleted and when the user lacks the permission. ' +
-						'Check that the space still exists. OpenCloud shows the activities of a space only to users who may ' +
-						'list its members and shares, for example the managers of a project space or the owner of a personal space.',
+						'OpenCloud answers 403 both when the space does not exist and when the user lacks the permission. ' +
+						'It shows the activities of a space only to users who may list its members and shares, ' +
+						'for example the managers of a project space or the owner of a personal space.',
 				},
 			);
 		}
 		if (httpCode === '400') {
-			throw new NodeOperationError(this.getNode(), `OpenCloud rejected the space ID "${spaceId}"`, {
-				description:
-					'Pick the space from the list, or paste its ID (the drive ID, of the form storageId$spaceId).',
-			});
+			throw new NodeOperationError(
+				this.getNode(),
+				`OpenCloud rejected the activity query for space ${spaceId}`,
+				{
+					description:
+						'Check the space ID: pick the space from the list, or paste its ID (the drive ID, of the form storageId$spaceId).',
+				},
+			);
 		}
-		// Already a NodeApiError from openCloudApiRequest, which this returns unchanged.
 		throw new NodeApiError(this.getNode(), error as JsonObject);
 	}
 
-	// An id is needed for de-duplication: several activities can share a recordedTime.
 	return (response.value ?? []).filter(
-		(a): a is IdentifiedActivity => typeof a.id === 'string' && a.id.length > 0,
+		(a): a is Activity =>
+			typeof a.id === 'string' &&
+			a.id !== '' &&
+			!Number.isNaN(Date.parse(a.times?.recordedTime ?? '')),
 	);
 }
 
-// Remembers `activities` as seen and moves the cutoff up to LOOKBACK_MS before
-// the newest activity. Never moves the cutoff back.
-function remember(
+function advance(
+	state: Required<Pick<PollState, 'cutoff' | 'seen'>>,
+	activities: Activity[],
+): void {
+	const seen = { ...state.seen };
+	let cutoff = Date.parse(state.cutoff);
+	for (const activity of activities) {
+		seen[activity.id] = activity.times.recordedTime;
+		cutoff = Math.max(cutoff, Date.parse(activity.times.recordedTime) - LOOKBACK_MS);
+	}
+	for (const [id, recordedTime] of Object.entries(seen)) {
+		if (Date.parse(recordedTime) <= cutoff) delete seen[id];
+	}
+	state.cutoff = isoMillis(cutoff);
+	state.seen = seen;
+}
+
+async function startBaseline(
+	this: IPollFunctions,
 	state: PollState,
 	spaceId: string,
-	cutoff: string,
-	activities: IdentifiedActivity[],
-): void {
-	const seen: Record<string, string> = { ...(state.spaceId === spaceId ? state.seen : undefined) };
-	let newest = NaN;
-	for (const a of activities) {
-		seen[a.id] = a.times?.recordedTime ?? '';
-		const t = timeOf(a);
-		if (!Number.isNaN(t) && !(t <= newest)) newest = t;
-	}
-
-	let cutoffMs = Date.parse(cutoff);
-	if (!Number.isNaN(newest)) cutoffMs = Math.max(cutoffMs, newest - LOOKBACK_MS);
-
-	const current = new Set(activities.map((a) => a.id));
-	for (const [id, recorded] of Object.entries(seen)) {
-		const t = Date.parse(recorded);
-		// At or before the cutoff: the next query does not return it any more.
-		// Without a time: keep it only while the server still returns it.
-		if (Number.isNaN(t) ? !current.has(id) : t <= cutoffMs) delete seen[id];
-	}
-
+): Promise<void> {
+	const [newest] = await fetchActivities.call(this, spaceId, ['sort:desc', 'limit:1']);
+	const cutoff = newest
+		? isoMillis(Date.parse(newest.times.recordedTime) - LOOKBACK_MS)
+		: isoMillis(0);
+	const present = newest ? await fetchActivities.call(this, spaceId, [`mtime>"${cutoff}"`]) : [];
+	const next = { cutoff, seen: {} };
+	advance(next, present);
 	state.spaceId = spaceId;
-	state.cutoff = new Date(cutoffMs).toISOString();
-	state.seen = seen;
+	state.cutoff = next.cutoff;
+	state.seen = next.seen;
+}
+
+async function newestMatching(
+	this: IPollFunctions,
+	spaceId: string,
+	matches: (activity: Activity) => boolean,
+	filtered: boolean,
+): Promise<Activity[]> {
+	const pageSize = filtered ? MANUAL_PAGE_SIZE : MANUAL_LIMIT;
+	const found: Activity[] = [];
+	let before: string | undefined;
+	for (let page = 0; page < MANUAL_MAX_PAGES && found.length < MANUAL_LIMIT; page++) {
+		const batch = await fetchActivities.call(this, spaceId, [
+			'sort:desc',
+			`limit:${pageSize}`,
+			...(before ? [`mtime<"${before}"`] : []),
+		]);
+		found.push(...batch.filter(matches));
+		if (batch.length < pageSize) break;
+		before = isoMillis(batch[batch.length - 1].times.recordedTime);
+	}
+	return found.slice(0, MANUAL_LIMIT);
 }
 
 export class OpenCloudTrigger implements INodeType {
@@ -268,21 +293,17 @@ export class OpenCloudTrigger implements INodeType {
 				default: [ANY_EVENT],
 				description:
 					'Which activity types to emit. "Any Event" (or an empty list) emits every activity, including ones of unknown type (event "other").',
-				// The first option also becomes "On Any Event" in n8n's node creator,
-				// which lists one trigger per option.
 				options: [
 					{ name: 'Any Event', value: ANY_EVENT, description: 'Every activity in the space' },
 					...ACTIVITY_TYPES.map((t) => ({ name: t.name, value: t.key })),
 				],
 			},
 		],
-		// Required by the community-nodes lint for every node, triggers included.
 		usableAsTool: true,
 	};
 
 	methods = {
 		listSearch: {
-			// Populate the Space picker from the drives the credential can see.
 			async searchSpaces(
 				this: ILoadOptionsFunctions,
 				filter?: string,
@@ -294,18 +315,12 @@ export class OpenCloudTrigger implements INodeType {
 					'',
 					{},
 					true,
-				)) as {
-					value?: Array<{ id?: string; name?: string; driveType?: string }>;
-				};
+				)) as DrivesResponse;
 				const term = (filter ?? '').trim().toLowerCase();
 				const results = (response.value ?? [])
-					// The virtual "Shares" drive and mount points have no activity log of their own.
 					.filter((d) => d.driveType !== 'virtual' && d.driveType !== 'mountpoint')
 					.filter((d) => d.id && (term === '' || (d.name ?? '').toLowerCase().includes(term)))
-					.map((d) => ({
-						name: `${d.name ?? d.id} (${d.driveType ?? 'drive'})`,
-						value: d.id as string,
-					}));
+					.map((d) => ({ name: driveLabel(d), value: d.id as string }));
 				return { results };
 			},
 		},
@@ -318,40 +333,42 @@ export class OpenCloudTrigger implements INodeType {
 		if (spaceId === '') {
 			throw new NodeOperationError(this.getNode(), 'No space selected');
 		}
+		if (/["\\]/.test(spaceId)) {
+			throw new NodeOperationError(this.getNode(), `Invalid space ID ${spaceId}`, {
+				description: 'A space ID (drive ID) has the form storageId$spaceId and contains no quotes.',
+			});
+		}
 		const events = this.getNodeParameter('events', []) as string[];
-		const matches = (a: Activity): boolean =>
-			events.length === 0 || events.includes(ANY_EVENT) || events.includes(eventOf(a));
+		const anyEvent = events.length === 0 || events.includes(ANY_EVENT);
+		const matches = (activity: Activity): boolean => anyEvent || events.includes(eventOf(activity));
 
-		// Manual test run: show the newest matching activities, without touching
-		// the state of the scheduled polls.
 		if (this.getMode() === 'manual') {
-			const newest = await fetchActivities.call(this, spaceId, [
-				'sort:desc',
-				`limit:${MANUAL_LIMIT}`,
-			]);
-			const items = newest.filter(matches).map((a) => decorate(a, spaceId));
+			const newest = await newestMatching.call(this, spaceId, matches, !anyEvent);
+			const items = newest.map((a) => toOutputItem(a, spaceId));
 			return items.length ? [this.helpers.returnJsonArray(items)] : null;
 		}
 
 		const state = this.getWorkflowStaticData('node') as PollState & IDataObject;
+		const activation = activationToken(this);
+		const reactivated = this.getActivationMode() === 'activate' && state.activation !== activation;
+		state.activation = activation;
 
-		// First scheduled poll after activation, or the space changed: remember
-		// what is there and emit nothing, so that activation does not replay history.
-		if (state.spaceId !== spaceId || state.cutoff === undefined || state.seen === undefined) {
-			const cutoff = new Date(Date.now() - LOOKBACK_MS).toISOString();
-			const present = await fetchActivities.call(this, spaceId, [`mtime>"${cutoff}"`]);
-			remember(state, spaceId, cutoff, present);
+		if (
+			reactivated ||
+			state.spaceId !== spaceId ||
+			state.cutoff === undefined ||
+			state.seen === undefined
+		) {
+			await startBaseline.call(this, state, spaceId);
 			return null;
 		}
 
-		// Only the activities after the cutoff, not the whole activity log (up to
-		// ACTIVITYLOG_MAX_ACTIVITIES, 6000 by default, each resolved by the server).
 		const recent = await fetchActivities.call(this, spaceId, [`mtime>"${state.cutoff}"`]);
 		const seen = state.seen;
 		const fresh = recent.filter((a) => !Object.prototype.hasOwnProperty.call(seen, a.id));
-		remember(state, spaceId, state.cutoff, recent);
+		advance(state as Required<Pick<PollState, 'cutoff' | 'seen'>>, recent);
 
-		const unknown = fresh.filter((a) => eventOf(a) === 'other');
+		const unknown = fresh.filter((a) => eventOf(a) === OTHER_EVENT);
 		if (unknown.length > 0) {
 			this.logger?.warn(
 				`OpenCloud Trigger: ${unknown.length} new activities with an unknown message template. ` +
@@ -360,7 +377,7 @@ export class OpenCloudTrigger implements INodeType {
 			);
 		}
 
-		const emit = fresh.filter(matches).map((a) => decorate(a, spaceId));
+		const emit = fresh.filter(matches).map((a) => toOutputItem(a, spaceId));
 		return emit.length ? [this.helpers.returnJsonArray(emit)] : null;
 	}
 }

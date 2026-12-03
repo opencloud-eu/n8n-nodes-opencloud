@@ -9,10 +9,13 @@ import https from 'node:https';
 import type {
 	IDataObject,
 	IExecuteFunctions,
+	IGetNodeParameterOptions,
 	IHttpRequestOptions,
 	ILoadOptionsFunctions,
 	INode,
 	IPollFunctions,
+	NodeParameterValueType,
+	WorkflowActivateMode,
 	WorkflowExecuteMode,
 } from 'n8n-workflow';
 
@@ -138,6 +141,26 @@ function buildRequestSpy() {
 	});
 }
 
+function parameterValue(
+	parameters: Record<string, unknown>,
+	name: string,
+	fallback: unknown,
+	options?: IGetNodeParameterOptions,
+): NodeParameterValueType | object {
+	if (!(name in parameters)) return fallback as NodeParameterValueType;
+	const raw = parameters[name];
+	// Mirror n8n's runtime behavior: with extractValue: true, a
+	// resourceLocator-shaped value ({__rl, mode, value}) unwraps to .value.
+	if (options?.extractValue && raw !== null && typeof raw === 'object' && (raw as { __rl?: boolean }).__rl === true) {
+		return (raw as { value?: unknown }).value as NodeParameterValueType;
+	}
+	return raw as NodeParameterValueType;
+}
+
+function testNode(name: string, type: string): INode {
+	return { id: 'test-node', name, type, typeVersion: 1, position: [0, 0], parameters: {} };
+}
+
 /**
  * Builds a mocked IExecuteFunctions wired to fire real axios calls, so nock
  * intercepts at the wire (mock mode) or requests pass through to the real
@@ -150,18 +173,8 @@ export function makeExecuteFunctions(opts: {
 }) {
 	const fns = mock<IExecuteFunctions>();
 
-	fns.getNodeParameter.mockImplementation(
-		(name: string, _itemIndex: number, fallback?: unknown, options?: { extractValue?: boolean }) => {
-			if (!(name in opts.parameters)) return fallback;
-			const raw = opts.parameters[name];
-			// Mirror n8n's runtime behavior: with extractValue: true, a
-			// resourceLocator-shaped value ({__rl, mode, value}) unwraps to .value.
-			// Bare strings pass through unchanged.
-			if (options?.extractValue && raw !== null && typeof raw === 'object' && (raw as { __rl?: boolean }).__rl === true) {
-				return (raw as { value?: unknown }).value;
-			}
-			return raw;
-		},
+	fns.getNodeParameter.mockImplementation((name, _itemIndex, fallback, options) =>
+		parameterValue(opts.parameters, name, fallback, options),
 	);
 
 	fns.getCredentials.mockResolvedValue(credentials);
@@ -181,14 +194,7 @@ export function makeExecuteFunctions(opts: {
 	fns.getInputData.mockReturnValue([inputItem as never]);
 
 	fns.continueOnFail.mockReturnValue(opts.continueOnFail ?? false);
-	fns.getNode.mockReturnValue({
-		id: 'test-node',
-		name: 'OpenCloud',
-		type: '@opencloud-eu/n8n-nodes-opencloud.openCloud',
-		typeVersion: 1,
-		position: [0, 0],
-		parameters: {},
-	} as INode);
+	fns.getNode.mockReturnValue(testNode('OpenCloud', '@opencloud-eu/n8n-nodes-opencloud.openCloud'));
 
 	const requestSpy = buildRequestSpy();
 
@@ -226,18 +232,11 @@ export function makeLoadOptionsFunctions(opts: {
 }) {
 	const fns = mock<ILoadOptionsFunctions>();
 
-	fns.getCurrentNodeParameter.mockImplementation((name: string) => {
-		return opts.currentParameters?.[name];
-	});
+	fns.getCurrentNodeParameter.mockImplementation(
+		(name) => opts.currentParameters?.[name] as NodeParameterValueType,
+	);
 	fns.getCredentials.mockResolvedValue(credentials);
-	fns.getNode.mockReturnValue({
-		id: 'test-node',
-		name: 'OpenCloud',
-		type: '@opencloud-eu/n8n-nodes-opencloud.openCloud',
-		typeVersion: 1,
-		position: [0, 0],
-		parameters: {},
-	} as INode);
+	fns.getNode.mockReturnValue(testNode('OpenCloud', '@opencloud-eu/n8n-nodes-opencloud.openCloud'));
 
 	const requestSpy = buildRequestSpy();
 	(fns as unknown as { helpers: { httpRequestWithAuthentication: typeof requestSpy } }).helpers = {
@@ -249,50 +248,31 @@ export function makeLoadOptionsFunctions(opts: {
 
 /**
  * Builds a mocked IPollFunctions for testing a polling trigger's poll() method.
- * Same axios-backed request spy as the other factories (nock intercepts at the
- * wire). `mode` selects manual vs scheduled; `staticData` is the persisted
- * workflow static-data object. Pass the SAME object across poll() calls to
- * exercise de-duplication across runs.
+ * Same axios-backed request spy as the other factories. `mode` selects manual
+ * vs scheduled, `activationMode` how the workflow was activated. `staticData`
+ * is the persisted workflow static data: pass the SAME object across poll()
+ * calls to exercise de-duplication across runs. Calling poll() repeatedly on
+ * the same `fns` models the polls of one activation.
  */
 export function makePollFunctions(opts: {
 	parameters: Record<string, unknown>;
 	mode?: WorkflowExecuteMode;
+	activationMode?: WorkflowActivateMode;
 	staticData?: IDataObject;
 }) {
 	const fns = mock<IPollFunctions>();
 	const staticData: IDataObject = opts.staticData ?? {};
 
-	// IPollFunctions.getNodeParameter signature is (name, fallback?, options?) with
-	// no itemIndex. Mirror n8n's extractValue unwrap of a resourceLocator value.
-	fns.getNodeParameter.mockImplementation(
-		(name: string, fallback?: unknown, options?: { extractValue?: boolean }) => {
-			if (!(name in opts.parameters)) return fallback;
-			const raw = opts.parameters[name];
-			if (options?.extractValue && raw !== null && typeof raw === 'object' && (raw as { __rl?: boolean }).__rl === true) {
-				return (raw as { value?: unknown }).value;
-			}
-			return raw;
-		},
+	fns.getNodeParameter.mockImplementation((name, fallback, options) =>
+		parameterValue(opts.parameters, name, fallback, options),
 	);
 	fns.getMode.mockReturnValue(opts.mode ?? 'trigger');
+	fns.getActivationMode.mockReturnValue(opts.activationMode ?? 'init');
 	fns.getWorkflowStaticData.mockReturnValue(staticData);
 	fns.getCredentials.mockResolvedValue(credentials);
-	// Real IPollFunctions always exposes a logger; the auto-mock doesn't stub the
-	// nested object, so provide it for code paths that emit diagnostics.
-	(fns as unknown as { logger: Record<string, ReturnType<typeof vi.fn>> }).logger = {
-		warn: vi.fn(),
-		info: vi.fn(),
-		debug: vi.fn(),
-		error: vi.fn(),
-	};
-	fns.getNode.mockReturnValue({
-		id: 'test-node',
-		name: 'OpenCloud Trigger',
-		type: '@opencloud-eu/n8n-nodes-opencloud.openCloudTrigger',
-		typeVersion: 1,
-		position: [0, 0],
-		parameters: {},
-	} as INode);
+	const logger = { warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() };
+	Object.assign(fns, { logger });
+	fns.getNode.mockReturnValue(testNode('OpenCloud Trigger', '@opencloud-eu/n8n-nodes-opencloud.openCloudTrigger'));
 
 	const requestSpy = buildRequestSpy();
 	const helpers = {
@@ -302,7 +282,7 @@ export function makePollFunctions(opts: {
 	};
 	(fns as unknown as { helpers: typeof helpers }).helpers = helpers;
 
-	return { fns, requestSpy, staticData };
+	return { fns, requestSpy, staticData, logger };
 }
 
 /**
@@ -343,6 +323,102 @@ export function nockMeDrives(): void {
 		.reply(200, {
 			value: [{ id: fixtures.MOCK_DRIVE, name: 'Personal', driveType: 'personal' }],
 		});
+}
+
+const integrationRequest = (config: AxiosRequestConfig) =>
+	axios.request({
+		...config,
+		url: `${INTEGRATION_URL}${config.url}`,
+		auth: { username: credentials.user, password: credentials.password },
+		httpsAgent: new https.Agent({ rejectUnauthorized: false }),
+		validateStatus: () => true,
+	});
+
+/** Integration mode only: creates a project space and returns its drive id. */
+export async function createProjectSpace(name: string): Promise<string> {
+	const res = await integrationRequest({
+		method: 'POST',
+		url: '/graph/v1.0/drives',
+		data: { name, driveType: 'project' },
+	});
+	if (res.status !== 201 && res.status !== 200) {
+		throw new Error(`Could not create project space ${name} (HTTP ${res.status})`);
+	}
+	return (res.data as { id: string }).id;
+}
+
+/** Integration mode only: disables and purges a project space. */
+export async function deleteProjectSpace(driveId: string): Promise<void> {
+	await integrationRequest({ method: 'DELETE', url: `/graph/v1.0/drives/${driveId}` });
+	await integrationRequest({
+		method: 'DELETE',
+		url: `/graph/v1.0/drives/${driveId}`,
+		headers: { Purge: 'T' },
+	});
+}
+
+/** Integration mode only: uploads a small text file to the root of a drive. */
+export async function uploadTextFile(driveId: string, name: string, content: string): Promise<void> {
+	const res = await integrationRequest({
+		method: 'PUT',
+		url: `/dav/spaces/${driveId}/${encodeURIComponent(name)}`,
+		data: content,
+		headers: { 'Content-Type': 'text/plain' },
+	});
+	if (res.status >= 300) throw new Error(`Could not upload ${name} (HTTP ${res.status})`);
+}
+
+export interface FakeActivity {
+	id: string;
+	recordedTime: string;
+	message: string;
+	resourceName?: string;
+}
+
+/**
+ * Mock mode: answers the activitylog endpoint from an in-memory list, applying
+ * the KQL terms the way the server does (`mtime>` and `mtime<` are exclusive,
+ * `sort:desc` reverses the ascending order, `limit` cuts after sorting).
+ * Register it in each test, as isolateNetwork() removes all interceptors.
+ */
+export function fakeActivityLog(activities: FakeActivity[] = []) {
+	nock(MOCK_SERVER)
+		.persist()
+		.get('/graph/v1beta1/extensions/org.libregraph/activities')
+		.query(true)
+		.reply((request: { url: string }) => {
+			const kql = new URL(request.url).searchParams.get('kql') ?? '';
+			let result = [...activities].sort((a, b) => Date.parse(a.recordedTime) - Date.parse(b.recordedTime));
+			let limit = 0;
+			for (const term of kql.split(' AND ')) {
+				const time = /^mtime([<>])"(.+)"$/.exec(term);
+				if (time) {
+					const bound = Date.parse(time[2]);
+					result = result.filter((a) =>
+						time[1] === '>' ? Date.parse(a.recordedTime) > bound : Date.parse(a.recordedTime) < bound,
+					);
+				}
+				if (term === 'sort:desc') result.reverse();
+				if (term.startsWith('limit:')) limit = Number(term.slice('limit:'.length));
+			}
+			if (limit > 0) result = result.slice(0, limit);
+			return [
+				200,
+				{
+					value: result.map((a) => ({
+						id: a.id,
+						times: { recordedTime: a.recordedTime },
+						template: { message: a.message, variables: { resource: { name: a.resourceName ?? '' } } },
+					})),
+				},
+			];
+		});
+	return {
+		activities,
+		add(activity: FakeActivity) {
+			activities.push(activity);
+		},
+	};
 }
 
 /** Re-export shapes used by tests. */
