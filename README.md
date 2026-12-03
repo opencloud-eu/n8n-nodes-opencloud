@@ -20,6 +20,26 @@ copy, move, delete).
 | **Folder** | Copy · Create · Delete · List · Move · Share |
 | **User** | Create · Delete · Get · Get Many · Update *(admin only)* |
 
+## Trigger
+
+**OpenCloud Trigger** starts a workflow on new activity in a space (and all
+its folders): files added, updated, deleted, moved or renamed, shares, links
+and members added, updated or removed. It polls
+the space's activity log on n8n's poll schedule and emits one item per new
+activity (`event`, `recordedTime`, `id`, `spaceId`, `message`, `variables`).
+By default (**Any Event**) it emits every activity; select event types to
+emit only those.
+
+- Activation does not replay older activity. Each activity is emitted once.
+- The credential's user must be allowed to read the space's activity log,
+  e.g. a manager of a project space or the owner of a personal space.
+- Delivery is best effort: OpenCloud keeps a limited number of activities,
+  and an activity that is recorded more than ten minutes late is missed. A
+  file that is added and deleted again between two polls shows up as deleted
+  only.
+- The event type is derived from the activity's English message template, as
+  the activity log has no type field.
+
 ## Credentials
 
 | Field | Notes |
