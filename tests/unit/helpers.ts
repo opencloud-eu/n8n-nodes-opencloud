@@ -7,10 +7,16 @@ import nock from 'nock';
 import axios, { type AxiosRequestConfig, type ResponseType } from 'axios';
 import https from 'node:https';
 import type {
+	IDataObject,
 	IExecuteFunctions,
+	IGetNodeParameterOptions,
 	IHttpRequestOptions,
 	ILoadOptionsFunctions,
 	INode,
+	IPollFunctions,
+	NodeParameterValueType,
+	WorkflowActivateMode,
+	WorkflowExecuteMode,
 } from 'n8n-workflow';
 
 /**
@@ -39,7 +45,7 @@ export const fixtures = {
 	},
 };
 
-const credentials = {
+export const testCredentials = {
 	serverUrl: fixtures.TEST_SERVER,
 	user: process.env.OPENCLOUD_USER ?? 'admin',
 	password: process.env.OPENCLOUD_PASSWORD ?? 'admin',
@@ -75,7 +81,7 @@ export async function getPersonalDriveId(): Promise<string> {
 	if (cachedPersonalDriveId) return cachedPersonalDriveId;
 
 	const res = await axios.get(`${INTEGRATION_URL}/graph/v1.0/me/drives`, {
-		auth: { username: credentials.user, password: credentials.password },
+		auth: { username: testCredentials.user, password: testCredentials.password },
 		httpsAgent: new https.Agent({ rejectUnauthorized: false }),
 		validateStatus: () => true,
 	});
@@ -112,7 +118,7 @@ function buildRequestSpy() {
 			headers: { ...(options.headers as Record<string, string>) },
 			params: options.qs,
 			data: options.body,
-			auth: { username: credentials.user, password: credentials.password },
+			auth: { username: testCredentials.user, password: testCredentials.password },
 			validateStatus: () => true,
 			httpsAgent: new https.Agent({ rejectUnauthorized: false }),
 		};
@@ -135,6 +141,26 @@ function buildRequestSpy() {
 	});
 }
 
+function parameterValue(
+	parameters: Record<string, unknown>,
+	name: string,
+	fallback: unknown,
+	options?: IGetNodeParameterOptions,
+): NodeParameterValueType | object {
+	if (!(name in parameters)) return fallback as NodeParameterValueType;
+	const raw = parameters[name];
+	// Mirror n8n's runtime behavior: with extractValue: true, a
+	// resourceLocator-shaped value ({__rl, mode, value}) unwraps to .value.
+	if (options?.extractValue && raw !== null && typeof raw === 'object' && (raw as { __rl?: boolean }).__rl === true) {
+		return (raw as { value?: unknown }).value as NodeParameterValueType;
+	}
+	return raw as NodeParameterValueType;
+}
+
+function testNode(name: string, type: string): INode {
+	return { id: 'test-node', name, type, typeVersion: 1, position: [0, 0], parameters: {} };
+}
+
 /**
  * Builds a mocked IExecuteFunctions wired to fire real axios calls, so nock
  * intercepts at the wire (mock mode) or requests pass through to the real
@@ -147,21 +173,11 @@ export function makeExecuteFunctions(opts: {
 }) {
 	const fns = mock<IExecuteFunctions>();
 
-	fns.getNodeParameter.mockImplementation(
-		(name: string, _itemIndex: number, fallback?: unknown, options?: { extractValue?: boolean }) => {
-			if (!(name in opts.parameters)) return fallback;
-			const raw = opts.parameters[name];
-			// Mirror n8n's runtime behavior: with extractValue: true, a
-			// resourceLocator-shaped value ({__rl, mode, value}) unwraps to .value.
-			// Bare strings pass through unchanged.
-			if (options?.extractValue && raw !== null && typeof raw === 'object' && (raw as { __rl?: boolean }).__rl === true) {
-				return (raw as { value?: unknown }).value;
-			}
-			return raw;
-		},
+	fns.getNodeParameter.mockImplementation((name, _itemIndex, fallback, options) =>
+		parameterValue(opts.parameters, name, fallback, options),
 	);
 
-	fns.getCredentials.mockResolvedValue(credentials);
+	fns.getCredentials.mockResolvedValue(testCredentials);
 
 	const inputItem = opts.inputBinary
 		? {
@@ -178,14 +194,7 @@ export function makeExecuteFunctions(opts: {
 	fns.getInputData.mockReturnValue([inputItem as never]);
 
 	fns.continueOnFail.mockReturnValue(opts.continueOnFail ?? false);
-	fns.getNode.mockReturnValue({
-		id: 'test-node',
-		name: 'OpenCloud',
-		type: '@opencloud-eu/n8n-nodes-opencloud.openCloud',
-		typeVersion: 1,
-		position: [0, 0],
-		parameters: {},
-	} as INode);
+	fns.getNode.mockReturnValue(testNode('OpenCloud', '@opencloud-eu/n8n-nodes-opencloud.openCloud'));
 
 	const requestSpy = buildRequestSpy();
 
@@ -223,18 +232,11 @@ export function makeLoadOptionsFunctions(opts: {
 }) {
 	const fns = mock<ILoadOptionsFunctions>();
 
-	fns.getCurrentNodeParameter.mockImplementation((name: string) => {
-		return opts.currentParameters?.[name];
-	});
-	fns.getCredentials.mockResolvedValue(credentials);
-	fns.getNode.mockReturnValue({
-		id: 'test-node',
-		name: 'OpenCloud',
-		type: '@opencloud-eu/n8n-nodes-opencloud.openCloud',
-		typeVersion: 1,
-		position: [0, 0],
-		parameters: {},
-	} as INode);
+	fns.getCurrentNodeParameter.mockImplementation(
+		(name) => opts.currentParameters?.[name] as NodeParameterValueType,
+	);
+	fns.getCredentials.mockResolvedValue(testCredentials);
+	fns.getNode.mockReturnValue(testNode('OpenCloud', '@opencloud-eu/n8n-nodes-opencloud.openCloud'));
 
 	const requestSpy = buildRequestSpy();
 	(fns as unknown as { helpers: { httpRequestWithAuthentication: typeof requestSpy } }).helpers = {
@@ -242,6 +244,45 @@ export function makeLoadOptionsFunctions(opts: {
 	};
 
 	return { fns, requestSpy };
+}
+
+/**
+ * Builds a mocked IPollFunctions for testing a polling trigger's poll() method.
+ * Same axios-backed request spy as the other factories. `mode` selects manual
+ * vs scheduled, `activationMode` how the workflow was activated. `staticData`
+ * is the persisted workflow static data: pass the SAME object across poll()
+ * calls to exercise de-duplication across runs. Calling poll() repeatedly on
+ * the same `fns` models the polls of one activation.
+ */
+export function makePollFunctions(opts: {
+	parameters: Record<string, unknown>;
+	mode?: WorkflowExecuteMode;
+	activationMode?: WorkflowActivateMode;
+	staticData?: IDataObject;
+}) {
+	const fns = mock<IPollFunctions>();
+	const staticData: IDataObject = opts.staticData ?? {};
+
+	fns.getNodeParameter.mockImplementation((name, fallback, options) =>
+		parameterValue(opts.parameters, name, fallback, options),
+	);
+	fns.getMode.mockReturnValue(opts.mode ?? 'trigger');
+	fns.getActivationMode.mockReturnValue(opts.activationMode ?? 'init');
+	fns.getWorkflowStaticData.mockReturnValue(staticData);
+	fns.getCredentials.mockResolvedValue(testCredentials);
+	const logger = { warn: vi.fn(), info: vi.fn(), debug: vi.fn(), error: vi.fn() };
+	Object.assign(fns, { logger });
+	fns.getNode.mockReturnValue(testNode('OpenCloud Trigger', '@opencloud-eu/n8n-nodes-opencloud.openCloudTrigger'));
+
+	const requestSpy = buildRequestSpy();
+	const helpers = {
+		httpRequestWithAuthentication: requestSpy,
+		returnJsonArray: (items: IDataObject | IDataObject[]) =>
+			(Array.isArray(items) ? items : [items]).map((json) => ({ json })),
+	};
+	(fns as unknown as { helpers: typeof helpers }).helpers = helpers;
+
+	return { fns, requestSpy, staticData, logger };
 }
 
 /**

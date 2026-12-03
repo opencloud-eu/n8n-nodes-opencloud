@@ -20,6 +20,33 @@ copy, move, delete).
 | **Folder** | Copy · Create · Delete · List · Move · Share |
 | **User** | Create · Delete · Get · Get Many · Update *(admin only)* |
 
+## Trigger
+
+**OpenCloud Trigger** starts a workflow on new activity in a space (and all
+its folders): files added, updated, deleted, moved or renamed, shares, links
+and members added, updated or removed. It polls the space's activity log on
+n8n's poll schedule and emits one item per new activity (`event`,
+`recordedTime`, `id`, `spaceId`, `message`, `variables`). By default
+(**Any Event**) it emits every activity; select event types to emit only those.
+
+- Each activity is emitted once.
+- Neither activating the workflow nor changing the space replays older
+  activity, including activity while the workflow was inactive. After an n8n
+  restart, or when a new version of an active workflow is published, the
+  trigger catches up on what happened in between.
+- A manual run ("Fetch Test Event") shows the 20 newest matching activities.
+  With an event filter it looks at no more than the 500 newest activities.
+  OpenCloud returns activities in the order it stored them, not strictly by
+  time, so the manual run can miss an activity that was stored late.
+- The credential's user must be allowed to read the space's activity log,
+  e.g. a manager of a project space or the owner of a personal space.
+- Delivery is best effort: OpenCloud keeps a limited number of activities,
+  and an activity that is recorded more than ten minutes late is missed. A
+  file that is added and deleted again between two polls shows up as deleted
+  only.
+- The event type is derived from the activity's English message template, as
+  the activity log has no type field.
+
 ## Credentials
 
 | Field | Notes |
@@ -67,7 +94,9 @@ Requires Node.js ≥ 20.15.
 ```bash
 pnpm install
 pnpm build        # compile to dist/
-pnpm test         # vitest unit tests (mocked, fast)
+pnpm test         # vitest unit tests: mocked and fast, or against a real
+                  # OpenCloud with OPENCLOUD_URL set (slower: the trigger
+                  # tests create a project space and wait for activities)
 pnpm test:e2e     # Playwright end-to-end (see below)
 pnpm lint         # n8n-node lint, strict / Cloud-compatible
 pnpm typecheck
@@ -103,11 +132,18 @@ credential id before importing:
 ./examples/apply-credentials.sh <credential-id> > /tmp/smoke.workflow.json
 ```
 
-### End-to-end smoke
+### End-to-end tests
 
 `tests/e2e/smoke.spec.ts` is a Playwright test that automates the full path:
 log in to n8n → create the credential → import the example workflow → run from
 the manual trigger → assert success.
+
+`tests/e2e/trigger.spec.ts` tests the OpenCloud Trigger. Its tests run
+serially in a project space it creates and deletes again: the space picker, a
+manual run, and an active workflow that fires once for a new upload without
+replaying older activity. It waits for n8n's one-minute polls and takes about
+two and a half minutes. To delete the space it calls OPENCLOUD_URL directly;
+when the test runner cannot reach that URL, the space is only disabled.
 
 For self-contained CI-style runs the compose file ships an OpenCloud service
 under the `ci` profile:

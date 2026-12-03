@@ -5,6 +5,7 @@ import type {
 	IHttpRequestMethods,
 	IHttpRequestOptions,
 	ILoadOptionsFunctions,
+	IPollFunctions,
 	JsonObject,
 } from 'n8n-workflow';
 import { NodeApiError, NodeOperationError } from 'n8n-workflow';
@@ -40,6 +41,11 @@ function extractErrorCode(error: unknown): string {
 		if (typeof c === 'string' && c.length > 0) return c;
 	}
 	return '';
+}
+
+export function extractHttpCode(error: unknown): string {
+	const e = error as { httpCode?: unknown; statusCode?: unknown; cause?: { statusCode?: unknown } };
+	return String(e.httpCode ?? e.statusCode ?? e.cause?.statusCode ?? '');
 }
 
 // Minimal shapes for the Libre Graph responses we read. Extend these
@@ -84,6 +90,10 @@ export interface RoleDefinition {
 	rolePermissions?: UnifiedRolePermission[];
 }
 
+export function driveLabel(drive: Drive): string {
+	return `${drive.name ?? drive.id} (${drive.driveType ?? 'drive'})`;
+}
+
 /**
  * Wrapper around `httpRequestWithAuthentication` that resolves the OpenCloud
  * server URL from credentials when called with a path, or accepts an absolute
@@ -93,7 +103,7 @@ export interface RoleDefinition {
  * Buffer in that case. Otherwise responses are JSON-parsed when `json: true`.
  */
 export async function openCloudApiRequest<T = unknown>(
-	this: IExecuteFunctions | IHookFunctions | ILoadOptionsFunctions,
+	this: IExecuteFunctions | IHookFunctions | ILoadOptionsFunctions | IPollFunctions,
 	method: IHttpRequestMethods,
 	urlOrPath: string,
 	body: IDataObject | string | Buffer = '',
