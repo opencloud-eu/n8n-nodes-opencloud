@@ -120,29 +120,22 @@ export async function waitForExecution(
 	execId: string,
 	timeoutMs = 60_000,
 ): Promise<Execution> {
+	const deadline = Date.now() + timeoutMs;
 	let exec: Execution = { id: execId, status: '', data: '' };
-	await expect
-		.poll(
-			async () => {
-				const r = await api.get(`${cfg.n8nUrl}/rest/executions/${execId}`);
-				if (r.ok()) {
-					const d = ((await r.json()) as { data: { status?: string; data?: unknown } }).data;
-					exec = {
-						id: execId,
-						status: d.status ?? '',
-						data: typeof d.data === 'string' ? d.data : JSON.stringify(d.data ?? ''),
-					};
-				}
-				return ['success', 'error', 'crashed', 'canceled'].includes(exec.status);
-			},
-			{
-				timeout: timeoutMs,
-				intervals: [500, 1_000],
-				message: `execution ${execId} did not finish`,
-			},
-		)
-		.toBe(true);
-	return exec;
+	while (Date.now() < deadline) {
+		const r = await api.get(`${cfg.n8nUrl}/rest/executions/${execId}`);
+		if (r.ok()) {
+			const d = ((await r.json()) as { data: { status?: string; data?: unknown } }).data;
+			exec = {
+				id: execId,
+				status: d.status ?? '',
+				data: typeof d.data === 'string' ? d.data : JSON.stringify(d.data ?? ''),
+			};
+			if (['success', 'error', 'crashed', 'canceled'].includes(exec.status)) return exec;
+		}
+		await new Promise((resolve) => setTimeout(resolve, 1_000));
+	}
+	throw new Error(`timed out waiting for execution ${execId}; last status '${exec.status}'`);
 }
 
 export async function executionsOf(
