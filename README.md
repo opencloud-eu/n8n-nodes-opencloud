@@ -35,6 +35,9 @@ n8n's poll schedule and emits one item per new activity (`event`,
   restart, or when a new version of an active workflow is published, the
   trigger catches up on what happened in between.
 - A manual run ("Fetch Test Event") shows the 20 newest matching activities.
+  With an event filter it looks at no more than the 500 newest activities.
+  OpenCloud returns activities in the order it stored them, not strictly by
+  time, so the manual run can miss an activity that was stored late.
 - The credential's user must be allowed to read the space's activity log,
   e.g. a manager of a project space or the owner of a personal space.
 - Delivery is best effort: OpenCloud keeps a limited number of activities,
@@ -91,7 +94,9 @@ Requires Node.js ≥ 20.15.
 ```bash
 pnpm install
 pnpm build        # compile to dist/
-pnpm test         # vitest unit tests (mocked, fast)
+pnpm test         # vitest unit tests: mocked and fast, or against a real
+                  # OpenCloud with OPENCLOUD_URL set (slower: the trigger
+                  # tests create a project space and wait for activities)
 pnpm test:e2e     # Playwright end-to-end (see below)
 pnpm lint         # n8n-node lint, strict / Cloud-compatible
 pnpm typecheck
