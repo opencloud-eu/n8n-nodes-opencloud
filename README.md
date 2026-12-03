@@ -24,13 +24,17 @@ copy, move, delete).
 
 **OpenCloud Trigger** starts a workflow on new activity in a space (and all
 its folders): files added, updated, deleted, moved or renamed, shares, links
-and members added, updated or removed. It polls
-the space's activity log on n8n's poll schedule and emits one item per new
-activity (`event`, `recordedTime`, `id`, `spaceId`, `message`, `variables`).
-By default (**Any Event**) it emits every activity; select event types to
-emit only those.
+and members added, updated or removed. It polls the space's activity log on
+n8n's poll schedule and emits one item per new activity (`event`,
+`recordedTime`, `id`, `spaceId`, `message`, `variables`). By default
+(**Any Event**) it emits every activity; select event types to emit only those.
 
-- Activation does not replay older activity. Each activity is emitted once.
+- Each activity is emitted once.
+- Neither activating the workflow nor changing the space replays older
+  activity, including activity while the workflow was inactive. After an n8n
+  restart, or when a new version of an active workflow is published, the
+  trigger catches up on what happened in between.
+- A manual run ("Fetch Test Event") shows the 20 newest matching activities.
 - The credential's user must be allowed to read the space's activity log,
   e.g. a manager of a project space or the owner of a personal space.
 - Delivery is best effort: OpenCloud keeps a limited number of activities,
@@ -123,11 +127,18 @@ credential id before importing:
 ./examples/apply-credentials.sh <credential-id> > /tmp/smoke.workflow.json
 ```
 
-### End-to-end smoke
+### End-to-end tests
 
 `tests/e2e/smoke.spec.ts` is a Playwright test that automates the full path:
 log in to n8n → create the credential → import the example workflow → run from
 the manual trigger → assert success.
+
+`tests/e2e/trigger.spec.ts` tests the OpenCloud Trigger. Its tests run
+serially in a project space it creates and deletes again: the space picker, a
+manual run, and an active workflow that fires once for a new upload without
+replaying older activity. It waits for n8n's one-minute polls and takes about
+two and a half minutes. To delete the space it calls OPENCLOUD_URL directly;
+when the test runner cannot reach that URL, the space is only disabled.
 
 For self-contained CI-style runs the compose file ships an OpenCloud service
 under the `ci` profile:
