@@ -550,6 +550,12 @@ describe('OpenCloudTrigger.searchSpaces', () => {
 });
 
 describe('OpenCloudTrigger.description', () => {
+	it('is marked as beta, with a notice as its first parameter', () => {
+		expect(node.description.displayName).toBe('OpenCloud Trigger (Beta)');
+		expect(node.description.properties[0]).toMatchObject({ type: 'notice' });
+		expect(node.description.properties[0].displayName).toMatch(/^Beta: /);
+	});
+
 	it('offers "Any Event" first and by default, followed by the 13 event types', () => {
 		const events = node.description.properties.find((p) => p.name === 'events');
 		expect(events?.default).toEqual(['*']);

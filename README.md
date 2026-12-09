@@ -22,11 +22,18 @@ copy, move, delete).
 
 ## Trigger
 
-**OpenCloud Trigger** starts a workflow on new activity in a space (and all
-its folders): files added, updated, deleted, moved or renamed, shares, links
-and members added, updated or removed. It polls the space's activity log on
-n8n's poll schedule and emits one item per new activity (`event`,
-`recordedTime`, `id`, `spaceId`, `message`, `variables`). By default
+> **Beta.** The trigger polls the space's activity log, which OpenCloud builds
+> for display in the web UI, not for automation. It tells event types apart by
+> the English wording of each activity, and relies on what OpenCloud records
+> and how it pages the log. Any OpenCloud version may change these, and events
+> may then be missed or get the wrong type. Don't build critical workflows on
+> it.
+
+**OpenCloud Trigger (Beta)** starts a workflow on new activity in a space
+(and all its folders): files added, updated, deleted, moved or renamed,
+shares, links and members added, updated or removed. It polls the space's
+activity log on n8n's poll schedule and emits one item per new activity
+(`event`, `recordedTime`, `id`, `spaceId`, `message`, `variables`). By default
 (**Any Event**) it emits every activity; select event types to emit only those.
 
 - Each activity is emitted once.

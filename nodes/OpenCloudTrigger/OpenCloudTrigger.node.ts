@@ -252,7 +252,7 @@ async function newestMatching(
 
 export class OpenCloudTrigger implements INodeType {
 	description: INodeTypeDescription = {
-		displayName: 'OpenCloud Trigger',
+		displayName: 'OpenCloud Trigger (Beta)',
 		name: 'openCloudTrigger',
 		icon: { light: 'file:../../icons/opencloud.svg', dark: 'file:../../icons/opencloud.dark.svg' },
 		group: ['trigger'],
@@ -274,6 +274,13 @@ export class OpenCloudTrigger implements INodeType {
 			},
 		],
 		properties: [
+			{
+				displayName:
+					"Beta: this trigger polls the space's activity log, which OpenCloud builds for display, not for automation. It tells event types apart by the English wording of each activity, and relies on what OpenCloud records and how it pages the log. Any OpenCloud version may change these, and events may then be missed or get the wrong type. Don't build critical workflows on it.",
+				name: 'betaNotice',
+				type: 'notice',
+				default: '',
+			},
 			{
 				displayName: 'Space',
 				name: 'spaceId',
